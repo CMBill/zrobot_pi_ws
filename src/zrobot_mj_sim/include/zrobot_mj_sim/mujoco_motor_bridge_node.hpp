@@ -97,8 +97,10 @@ private:
 
     void publish_clock(const rclcpp::Time &stamp);
     void publish_odom(const rclcpp::Time &stamp);
+    void publish_zero_offsets(const rclcpp::Time &stamp);
     void on_replay_joint_state(const sensor_msgs::msg::JointState::SharedPtr msg);
     void on_replay_odom(const nav_msgs::msg::Odometry::SharedPtr msg);
+    void on_replay_zero_offsets(const sensor_msgs::msg::JointState::SharedPtr msg);
     void apply_tracking_camera();
 
     rclcpp::Time current_sim_time_locked() const;
@@ -120,9 +122,11 @@ private:
     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_state_pub_;
     rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub_;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr zero_offset_pub_;
     rclcpp::Publisher<rosgraph_msgs::msg::Clock>::SharedPtr clock_pub_;
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr replay_joint_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr replay_odom_sub_;
+    rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr replay_offset_sub_;
     rclcpp::TimerBase::SharedPtr control_timer_;
 
     rclcpp::Service<rs_interface::srv::RobStrideMsgs>::SharedPtr rob_stride_service_;
@@ -136,6 +140,7 @@ private:
 
     std::vector<JointHandle> joint_handles_;
     std::unordered_map<std::string, int> joint_qpos_adr_;
+    std::unordered_map<std::string, double> replay_zero_offsets_;
     int base_qpos_adr_{-1};
 
     SensorHandle orientation_sensor_;
