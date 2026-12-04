@@ -9,6 +9,7 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rs_interface REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(rosgraph_msgs REQUIRED)
 find_package(ament_index_cpp REQUIRED)
@@ -44,6 +45,7 @@ ament_target_dependencies(mujoco_motor_bridge_node
   rclcpp
   rs_interface
   sensor_msgs
+  nav_msgs
   std_msgs
   rosgraph_msgs
   ament_index_cpp

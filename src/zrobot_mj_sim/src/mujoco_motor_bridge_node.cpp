@@ -42,6 +42,7 @@ MujocoMotorBridgeNode::MujocoMotorBridgeNode()
       publish_joint_states_(true),
       publish_imu_(true),
       publish_clock_(true),
+      replay_mode_(false),
       has_state_(false),
       is_target_initialized_(false),
       control_mode_(ControlMode::kTorquePd),
@@ -62,6 +63,7 @@ MujocoMotorBridgeNode::MujocoMotorBridgeNode()
     publish_joint_states_ = declare_parameter<bool>("publish_joint_states", true);
     publish_imu_ = declare_parameter<bool>("publish_imu", true);
     publish_clock_ = declare_parameter<bool>("publish_clock", true);
+    replay_mode_ = declare_parameter<bool>("replay_mode", false);
     base_frame_ = declare_parameter<std::string>("base_frame", "base_link");
     imu_frame_ = declare_parameter<std::string>("imu_frame", "imu");
     model_path_ = declare_parameter<std::string>("model_path", "");
@@ -149,7 +151,23 @@ MujocoMotorBridgeNode::MujocoMotorBridgeNode()
 
     joint_state_pub_ = create_publisher<sensor_msgs::msg::JointState>("/joint_states", 10);
     imu_pub_ = create_publisher<sensor_msgs::msg::Imu>("/imu/data", 10);
+    odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("/odom", 10);
+    zero_offset_pub_ = create_publisher<sensor_msgs::msg::JointState>("/joint_zero_offsets", 10);
     clock_pub_ = create_publisher<rosgraph_msgs::msg::Clock>("/clock", 10);
+
+    if (replay_mode_)
+    {
+        replay_joint_sub_ = create_subscription<sensor_msgs::msg::JointState>(
+            "/joint_states", 50,
+            std::bind(&MujocoMotorBridgeNode::on_replay_joint_state, this, std::placeholders::_1));
+        replay_odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
+            "/odom", 50,
+            std::bind(&MujocoMotorBridgeNode::on_replay_odom, this, std::placeholders::_1));
+        replay_offset_sub_ = create_subscription<sensor_msgs::msg::JointState>(
+            "/joint_zero_offsets", 50,
+            std::bind(&MujocoMotorBridgeNode::on_replay_zero_offsets, this, std::placeholders::_1));
+        RCLCPP_INFO(get_logger(), "Replay mode: rendering /joint_states and /odom, physics stepping is off.");
+    }
 
     rob_stride_service_ = create_service<rs_interface::srv::RobStrideMsgs>(
         "/rob_stride_control",
@@ -282,6 +300,18 @@ void MujocoMotorBridgeNode::build_joint_mappings()
             model_->jnt_dofadr[joint_id],
             actuator_id,
             true};
+        joint_qpos_adr_[name] = model_->jnt_qposadr[joint_id];
+    }
+
+    const int base_joint = mj_name2id(model_, mjOBJ_JOINT, "floating_base_joint");
+    if (base_joint >= 0)
+    {
+        base_qpos_adr_ = model_->jnt_qposadr[base_joint];
+    }
+    else
+    {
+        RCLCPP_WARN(get_logger(), "floating_base_joint not found; /odom will be empty.");
+        base_qpos_adr_ = -1;
     }
 }
 
@@ -414,13 +444,20 @@ double MujocoMotorBridgeNode::compute_tau(
  */
 void MujocoMotorBridgeNode::control_loop()
 {
-    if (!model_ || !data_)
+    if (!model_ || !data_ || replay_mode_)
     {
         return;
     }
 
     if (!is_target_initialized_)
     {
+        rclcpp::Time stamp;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            stamp = current_sim_time_locked();
+        }
+        publish_odom(stamp);
+        publish_zero_offsets(stamp);
         return;
     }
 
@@ -464,6 +501,8 @@ void MujocoMotorBridgeNode::control_loop()
     {
         publish_imu(stamp, orientation, gyro, accel);
     }
+    publish_odom(stamp);
+    publish_zero_offsets(stamp);
 }
 
 /**
@@ -678,6 +717,128 @@ void MujocoMotorBridgeNode::publish_clock(const rclcpp::Time &stamp)
     clock_pub_->publish(msg);
 }
 
+void MujocoMotorBridgeNode::publish_odom(const rclcpp::Time &stamp)
+{
+    if (!odom_pub_ || base_qpos_adr_ < 0 || !data_)
+    {
+        return;
+    }
+
+    nav_msgs::msg::Odometry msg;
+    msg.header.stamp = stamp;
+    msg.header.frame_id = "world";
+    msg.child_frame_id = base_frame_;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const double *q = data_->qpos + base_qpos_adr_;
+        msg.pose.pose.position.x = q[0];
+        msg.pose.pose.position.y = q[1];
+        msg.pose.pose.position.z = q[2];
+        msg.pose.pose.orientation.w = q[3];
+        msg.pose.pose.orientation.x = q[4];
+        msg.pose.pose.orientation.y = q[5];
+        msg.pose.pose.orientation.z = q[6];
+    }
+    odom_pub_->publish(msg);
+}
+
+void MujocoMotorBridgeNode::publish_zero_offsets(const rclcpp::Time &stamp)
+{
+    if (!zero_offset_pub_)
+    {
+        return;
+    }
+
+    sensor_msgs::msg::JointState msg;
+    msg.header.stamp = stamp;
+    msg.header.frame_id = base_frame_;
+    msg.name = joint_names_;
+    msg.position.resize(active_joint_count_);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        for (size_t i = 0; i < active_joint_count_; ++i)
+        {
+            msg.position[i] = zero_offsets_[i];
+        }
+    }
+    zero_offset_pub_->publish(msg);
+}
+
+void MujocoMotorBridgeNode::on_replay_zero_offsets(const sensor_msgs::msg::JointState::SharedPtr msg)
+{
+    if (!replay_mode_)
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const size_t count = std::min(msg->name.size(), msg->position.size());
+    for (size_t i = 0; i < count; ++i)
+    {
+        replay_zero_offsets_[msg->name[i]] = msg->position[i];
+    }
+}
+
+void MujocoMotorBridgeNode::on_replay_joint_state(const sensor_msgs::msg::JointState::SharedPtr msg)
+{
+    if (!replay_mode_ || !model_ || !data_)
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const size_t count = std::min(msg->name.size(), msg->position.size());
+    for (size_t i = 0; i < count; ++i)
+    {
+        const auto found = joint_qpos_adr_.find(msg->name[i]);
+        if (found == joint_qpos_adr_.end())
+        {
+            continue;
+        }
+        const auto offset = replay_zero_offsets_.find(msg->name[i]);
+        const double zero_offset = offset == replay_zero_offsets_.end() ? 0.0 : offset->second;
+        data_->qpos[found->second] = msg->position[i] + zero_offset;
+    }
+    mj_forward(model_, data_);
+}
+
+void MujocoMotorBridgeNode::on_replay_odom(const nav_msgs::msg::Odometry::SharedPtr msg)
+{
+    if (!replay_mode_ || !model_ || !data_ || base_qpos_adr_ < 0)
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    double *q = data_->qpos + base_qpos_adr_;
+    q[0] = msg->pose.pose.position.x;
+    q[1] = msg->pose.pose.position.y;
+    q[2] = msg->pose.pose.position.z;
+    q[3] = msg->pose.pose.orientation.w;
+    q[4] = msg->pose.pose.orientation.x;
+    q[5] = msg->pose.pose.orientation.y;
+    q[6] = msg->pose.pose.orientation.z;
+    mj_forward(model_, data_);
+}
+
+void MujocoMotorBridgeNode::apply_tracking_camera()
+{
+    if (!model_)
+    {
+        return;
+    }
+    const int base_id = mj_name2id(model_, mjOBJ_BODY, "base_link");
+    if (base_id < 0)
+    {
+        return;
+    }
+    render_cam_.type = mjCAMERA_TRACKING;
+    render_cam_.trackbodyid = base_id;
+    render_cam_.distance = 3.4;
+    render_cam_.azimuth = 135.0;
+    render_cam_.elevation = -18.0;
+}
+
 /**
  * @brief 获取当前 MuJoCo 仿真时间。若 data 不可用则返回 ROS 系统时间。
  * @note 调用方需持有 state_mutex_ 锁。
@@ -765,6 +926,10 @@ void MujocoMotorBridgeNode::render_loop()
 
     mjv_defaultCamera(&render_cam_);
     mjv_defaultFreeCamera(model_, &render_cam_);
+    if (replay_mode_)
+    {
+        apply_tracking_camera();
+    }
     mjv_defaultOption(&render_opt_);
     mjv_defaultPerturb(&render_pert_);
 
@@ -939,6 +1104,10 @@ void MujocoMotorBridgeNode::render_scene()
     case 'c':
     case 'C':
         mjv_defaultFreeCamera(render_instance_->model_, &render_instance_->render_cam_);
+        if (render_instance_->replay_mode_)
+        {
+            render_instance_->apply_tracking_camera();
+        }
         break;
     default:
         break;
